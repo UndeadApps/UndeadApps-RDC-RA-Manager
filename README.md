@@ -3,7 +3,13 @@
 
 [Download the latest Windows x64 build](build/DesktopAndRemoteApp.exe) · [Changelog](CHANGELOG.md)
 
-The manager hosts active RDP desktops in one window, with a connection tree, live display sizing, and full-screen controls. It opens Windows-published RemoteApps through their native shortcuts. Saved connections can be exported and restored from the Backup menu.
+The manager hosts active RDP desktops in one window, with a connection tree, automatic workspace scaling, and full-screen controls. It opens Windows-published RemoteApps through their native shortcuts. Saved connections can be exported and restored from the Backup menu.
+
+### Desktop clipboard and keyboard
+
+Right-click an embedded desktop and choose **Properties** to change **Clipboard** or **Keyboard shortcuts**. Clipboard sharing is enabled by default. Windows shortcuts stay local by default. An imported RDP file can supply either setting, and changes in Properties take effect on the next connection. Server policy can restrict clipboard sharing.
+
+Embedded desktops scale to fit the workspace as the manager is resized, moved between displays, or switched to full screen. The remote desktop size is set when you connect. Windows-managed RemoteApps and RDP files use their original Windows connection settings.
 
 ### Build from source
 

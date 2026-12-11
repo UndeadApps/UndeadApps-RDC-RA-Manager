@@ -95,6 +95,20 @@ Friend NotInheritable Class Connection
         Return New Globalization.IdnMapping().GetAscii(host)
     End Function
 
+    Public ReadOnly Property ShareClipboard As Boolean
+        Get
+            If Edits IsNot Nothing AndAlso Edits.ClipboardSharing.HasValue Then Return Edits.ClipboardSharing.Value
+            Return Value("redirectclipboard") <> "0"
+        End Get
+    End Property
+
+    Public ReadOnly Property ForwardWindowsShortcuts As Boolean
+        Get
+            If Edits IsNot Nothing AndAlso Edits.KeyboardForwarding.HasValue Then Return Edits.KeyboardForwarding.Value
+            Return Value("keyboardhook") = "1"
+        End Get
+    End Property
+
     Public Function NativeRequired() As Boolean
         Return Kind <> "Remote Desktop" OrElse Value("signature") <> "" OrElse Value("gatewayhostname") <> "" OrElse
             Value("loadbalanceinfo") <> "" OrElse Value("alternate shell") <> "" OrElse Value("password 51") <> "" OrElse
@@ -106,18 +120,26 @@ End Class
 Friend NotInheritable Class ProfileEdits
     Public Title As String = ""
     Public Address As String = ""
-    Public Resolution As String = ""
+    Public ClipboardSharing As Boolean?
+    Public KeyboardForwarding As Boolean?
     Public User As String = ""
     Public Domain As String = ""
     Public PasswordCipher As String = ""
     Public HasCredentials As Boolean
+
+    Public Shared Function OptionalFlag(xml As XElement, name As String) As Boolean?
+        Dim value As Boolean
+        If Boolean.TryParse(CStr(xml.Element(name)), value) Then Return value
+        Return Nothing
+    End Function
 
     Public Shared Function Read(path As String) As ProfileEdits
         If Not File.Exists(path) Then Return New ProfileEdits()
         Dim xml = XElement.Load(path)
         Return New ProfileEdits With {
             .Title = If(CStr(xml.Element("title")), ""), .Address = If(CStr(xml.Element("address")), ""),
-            .Resolution = If(CStr(xml.Element("resolution")), ""), .User = If(CStr(xml.Element("user")), ""),
+            .ClipboardSharing = OptionalFlag(xml, "clipboard"), .KeyboardForwarding = OptionalFlag(xml, "keyboard-forwarding"),
+            .User = If(CStr(xml.Element("user")), ""),
             .Domain = If(CStr(xml.Element("domain")), ""), .PasswordCipher = If(CStr(xml.Element("password")), ""),
             .HasCredentials = If(CStr(xml.Element("credentials")), "") = "true"}
     End Function
@@ -127,7 +149,8 @@ Friend NotInheritable Class ProfileEdits
         Dim temporary = path & "." & Guid.NewGuid().ToString("N") & ".tmp"
         Try
             Dim xml As New XElement("profile", New XElement("title", Title), New XElement("address", Address),
-                New XElement("resolution", Resolution), New XElement("user", User), New XElement("domain", Domain),
+                New XElement("clipboard", ClipboardSharing), New XElement("keyboard-forwarding", KeyboardForwarding),
+                New XElement("user", User), New XElement("domain", Domain),
                 New XElement("password", PasswordCipher), New XElement("credentials", If(HasCredentials, "true", "false")))
             xml.Save(temporary)
             If File.Exists(path) Then
@@ -192,7 +215,7 @@ Friend NotInheritable Class ConnectionBackup
         Return New XElement("connection", New XAttribute("type", item.Extension),
             New XElement("original", Convert.ToBase64String(item.Data)),
             New XElement("name", edits.Title), New XElement("address", edits.Address),
-            New XElement("resolution", edits.Resolution),
+            New XElement("clipboard", edits.ClipboardSharing), New XElement("keyboard-forwarding", edits.KeyboardForwarding),
             New XElement("user", If(edits.HasCredentials, edits.User, "")),
             New XElement("domain", If(edits.HasCredentials, edits.Domain, "")),
             New XElement("credentials", If(edits.HasCredentials, "true", "false")))
@@ -239,7 +262,9 @@ Friend NotInheritable Class ConnectionBackup
         If data.Length = 0 OrElse data.Length > MaxProfileBytes Then Throw New FormatException("Invalid connection profile size.")
         Dim parsed = Connection.FromBytes("profile" & extension, data)
         Dim edits As New ProfileEdits With {.Title = If(CStr(element.Element("name")), ""),
-            .Address = If(CStr(element.Element("address")), ""), .Resolution = If(CStr(element.Element("resolution")), ""),
+            .Address = If(CStr(element.Element("address")), ""),
+            .ClipboardSharing = ProfileEdits.OptionalFlag(element, "clipboard"),
+            .KeyboardForwarding = ProfileEdits.OptionalFlag(element, "keyboard-forwarding"),
             .User = If(CStr(element.Element("user")), ""), .Domain = If(CStr(element.Element("domain")), ""),
             .HasCredentials = If(CStr(element.Element("credentials")), "") = "true"}
         If edits.Address <> "" Then
@@ -252,7 +277,6 @@ Friend NotInheritable Class ConnectionBackup
                 Throw New FormatException("An address override cannot be applied to a Windows-managed profile.")
             End If
         End If
-        If edits.Resolution <> "" Then edits.Resolution = ManagerWindow.CanonicalResolution(edits.Resolution)
         Return New Entry With {.Extension = extension, .Data = data, .Edits = edits}
     End Function
 
@@ -313,39 +337,6 @@ End Class
 Friend NotInheritable Class DesktopView
     Inherits AxHost
 
-    Private Shared ReadOnly RdpEvents As New Guid("336d5562-efa8-482e-8cb3-c5c0fc7a7db6")
-    Private Const RemoteDesktopSizeChange As Integer = 12
-    Private ReadOnly sizeChangedHandler As Action(Of Integer, Integer) = AddressOf RecordRemoteSize
-    Private eventSource As Object
-    Private lastRemoteSize As Size
-    Public ReadOnly Property RemoteSize As Size
-        Get
-            Return lastRemoteSize
-        End Get
-    End Property
-
-    Protected Overrides Sub CreateSink()
-        MyBase.CreateSink()
-        Dim client = GetOcx()
-        ComEventsHelper.Combine(client, RdpEvents, RemoteDesktopSizeChange, sizeChangedHandler)
-        eventSource = client
-    End Sub
-
-    Protected Overrides Sub DetachSink()
-        Try
-            If eventSource IsNot Nothing Then
-                ComEventsHelper.Remove(eventSource, RdpEvents, RemoteDesktopSizeChange, sizeChangedHandler)
-                eventSource = Nothing
-            End If
-        Finally
-            MyBase.DetachSink()
-        End Try
-    End Sub
-
-    Private Sub RecordRemoteSize(width As Integer, height As Integer)
-        lastRemoteSize = New Size(width, height)
-    End Sub
-
     Public Shared Function ProtocolSize(size As Size) As Size
         Dim width = Math.Min(8192, Math.Max(200, size.Width))
         Return New Size(width - width Mod 2, Math.Min(8192, Math.Max(200, size.Height)))
@@ -363,7 +354,7 @@ Friend NotInheritable Class DesktopView
         End Get
     End Property
 
-    Public Sub Configure(item As Connection, size As Size, automatic As Boolean)
+    Public Sub Configure(item As Connection, size As Size)
         Dim client As Object = GetOcx()
         Dim advanced As Object = client.AdvancedSettings7
         Dim port = 3389
@@ -377,7 +368,10 @@ Friend NotInheritable Class DesktopView
         advanced.RDPPort = port
         advanced.EnableCredSspSupport = True
         advanced.AuthenticationLevel = If(item.Value("authentication level") = "1", 1, 2)
-        advanced.SmartSizing = automatic
+        advanced.SmartSizing = True
+        advanced.RedirectClipboard = item.ShareClipboard
+        Dim secured As Object = client.SecuredSettings2
+        secured.KeyboardHookMode = If(item.ForwardWindowsShortcuts, 1, 0)
         If item.Edits IsNot Nothing AndAlso item.Edits.HasCredentials Then
             client.UserName = item.Edits.User
             client.Domain = item.Edits.Domain
@@ -385,21 +379,18 @@ Friend NotInheritable Class DesktopView
         End If
     End Sub
 
-    Public Sub SetSmartSizing(enabled As Boolean)
+#If Smoke Then
+    Friend Sub VerifySettings(expectedClipboard As Boolean, expectedHook As Integer, expectedSize As Size)
         Dim client As Object = GetOcx()
         Dim advanced As Object = client.AdvancedSettings7
-        advanced.SmartSizing = enabled
+        Dim secured As Object = client.SecuredSettings2
+        If Not CBool(advanced.SmartSizing) OrElse CBool(advanced.RedirectClipboard) <> expectedClipboard OrElse
+            CInt(secured.KeyboardHookMode) <> expectedHook OrElse
+            New Size(CInt(client.DesktopWidth), CInt(client.DesktopHeight)) <> expectedSize Then
+            Throw New InvalidOperationException("ActiveX scaling, clipboard, keyboard, or desktop dimensions differ.")
+        End If
     End Sub
-
-    Public Sub UpdateDisplay(size As Size, dpi As Integer)
-        Dim client As Object = GetOcx()
-        Dim physicalWidth = CUInt(Math.Max(10, CInt(size.Width * 25.4 / dpi)))
-        Dim physicalHeight = CUInt(Math.Max(10, CInt(size.Height * 25.4 / dpi)))
-        Dim scale = CUInt(Math.Max(100, Math.Min(500, CInt(dpi * 100 / 96))))
-        Dim deviceScale As UInteger = If(scale >= 180UI, 180UI, If(scale >= 140UI, 140UI, 100UI))
-        client.UpdateSessionDisplaySettings(CUInt(size.Width), CUInt(size.Height), physicalWidth, physicalHeight,
-                                            0UI, scale, deviceScale)
-    End Sub
+#End If
 
     Public Sub StartSession()
         Dim client As Object = GetOcx()
@@ -410,13 +401,8 @@ End Class
 Friend NotInheritable Class Session
     Public View As DesktopView
     Public Surface As Panel
-    Public ResolutionText As String
     Public Started As DateTime
     Public SeenConnection As Boolean
-    Public AppliedSize As Size
-    Public AppliedDpi As Integer
-    Public RequestedSize As Size
-    Public ResolutionDeadline As DateTime
 End Class
 
 Friend NotInheritable Class ManagerTheme
@@ -554,18 +540,12 @@ Friend NotInheritable Class ManagerWindow
     Private ReadOnly hint As New Label()
     Private ReadOnly pane As New Panel()
     Private ReadOnly address As New TextBox()
-    Private ReadOnly resolution As New ComboBox()
     Private ReadOnly connectButton As New Button()
     Private ReadOnly disconnectButton As New Button()
     Private ReadOnly removeButton As New Button()
-    Private ReadOnly applyDisplay As New Button()
-    Private ReadOnly displayTimer As New Timer With {.Interval = 250}
     Private ReadOnly connectionMenu As New ContextMenuStrip()
     Private ReadOnly backupMenu As New ContextMenuStrip()
 
-    <DllImport("user32.dll")>
-    Private Shared Function GetDpiForWindow(window As IntPtr) As UInteger
-    End Function
     Private ReadOnly sessions As New Dictionary(Of String, Session)(StringComparer.OrdinalIgnoreCase)
     Private ReadOnly stateTimer As New Timer With {.Interval = 800}
     Private ReadOnly statusText As New Label()
@@ -628,15 +608,6 @@ Friend NotInheritable Class ManagerWindow
         controls.Controls.Add(disconnectButton)
         StyleButton(removeButton, "Remove", AddressOf RemoveSelected)
         controls.Controls.Add(removeButton)
-        resolution.Margin = New Padding(8, 5, 0, 0)
-        resolution.DropDownStyle = ComboBoxStyle.DropDown
-        resolution.AccessibleName = "Desktop resolution"
-        resolution.Width = 130
-        resolution.Items.AddRange(New Object() {"Auto fit", "1024 × 768", "1280 × 720", "1600 × 900", "1920 × 1080", "2560 × 1440"})
-        resolution.SelectedIndex = 0
-        controls.Controls.Add(resolution)
-        StyleButton(applyDisplay, "Apply display", AddressOf ApplySelectedDisplay)
-        controls.Controls.Add(applyDisplay)
         StyleButton(fullScreenButton, "Full screen", AddressOf ToggleSessionFullScreen)
         controls.Controls.Add(fullScreenButton)
         stage.Dock = DockStyle.Fill
@@ -655,28 +626,8 @@ Friend NotInheritable Class ManagerWindow
         statusText.ForeColor = palette.Muted
         rootLayout.Controls.Add(statusText, 0, 1)
 
-        AddHandler tree.AfterSelect, Sub(sender, args)
-                                         Render()
-                                         LoadResolution()
-                                         QueueDisplay()
-                                     End Sub
-        AddHandler resolution.KeyDown, Sub(sender, args)
-                                           If args.KeyCode = Keys.Enter Then
-                                               args.SuppressKeyPress = True
-                                               Run(AddressOf ApplySelectedDisplay)
-                                           End If
-                                       End Sub
-        AddHandler resolution.SelectionChangeCommitted, Sub(sender, args) Run(AddressOf ApplySelectedDisplay)
-        AddHandler stage.SizeChanged, Sub(sender, args)
-                                          PositionFullScreenBar()
-                                          QueueDisplay()
-                                      End Sub
-        AddHandler LocationChanged, Sub(sender, args) QueueDisplay()
-        AddHandler Resize, Sub(sender, args) QueueDisplay()
-        AddHandler displayTimer.Tick, Sub(sender, args)
-                                          displayTimer.Stop()
-                                          UpdateVisibleAutoDisplay()
-                                      End Sub
+        AddHandler tree.AfterSelect, Sub(sender, args) Render()
+        AddHandler stage.SizeChanged, Sub(sender, args) PositionFullScreenBar()
         AddHandler tree.MouseDown, AddressOf SelectRightClickedNode
         Dim menuConnect = connectionMenu.Items.Add("Connect", Nothing, Sub(sender, args) Run(AddressOf ConnectSelected))
         Dim menuDisconnect = connectionMenu.Items.Add("Disconnect", Nothing, Sub(sender, args) Run(AddressOf DisconnectSelected))
@@ -715,7 +666,6 @@ Friend NotInheritable Class ManagerWindow
         AddHandler stateTimer.Tick, Sub(sender, args) PollSessions()
         AddHandler FormClosed, Sub(sender, args)
                                    stateTimer.Dispose()
-                                   displayTimer.Dispose()
                                    fullScreenBarTimer.Dispose()
                                    connectionMenu.Dispose()
                                    backupMenu.Dispose()
@@ -793,8 +743,8 @@ Friend NotInheritable Class ManagerWindow
 
     Private Sub ApplyTheme()
         ColorControls(Me)
-        stage.BackgroundImage = If(palette.Name = "Zombie Green", zombieBackground.Value, Nothing)
-        If stage.BackgroundImage IsNot Nothing Then hint.BackColor = Color.Transparent
+        Dim selection = Selected()
+        UpdateWorkspaceBackground(selection IsNot Nothing AndAlso sessions.ContainsKey(selection.FilePath))
         tree.LineColor = palette.Muted
         heading.ForeColor = palette.Accent
         hint.ForeColor = palette.Muted
@@ -809,6 +759,12 @@ Friend NotInheritable Class ManagerWindow
         For Each item As ToolStripMenuItem In themeMenu.Items
             item.Checked = item.Text = palette.Name
         Next
+    End Sub
+
+    Private Sub UpdateWorkspaceBackground(hasSession As Boolean)
+        Dim artwork = If(Not hasSession AndAlso palette.Name = "Zombie Green", zombieBackground.Value, Nothing)
+        If Not Object.ReferenceEquals(stage.BackgroundImage, artwork) Then stage.BackgroundImage = artwork
+        If artwork IsNot Nothing Then hint.BackColor = Color.Transparent
     End Sub
 
     Private Sub ColorControls(control As Control)
@@ -948,10 +904,7 @@ Friend NotInheritable Class ManagerWindow
         connectButton.Enabled = item IsNot Nothing AndAlso active Is Nothing
         disconnectButton.Enabled = active IsNot Nothing
         removeButton.Enabled = item IsNot Nothing AndAlso active Is Nothing AndAlso item.Kind <> "Windows published"
-        resolution.Visible = item IsNot Nothing AndAlso Not item.NativeRequired()
-        resolution.Enabled = active Is Nothing OrElse active.SeenConnection
-        applyDisplay.Visible = resolution.Visible
-        applyDisplay.Enabled = resolution.Enabled
+        UpdateWorkspaceBackground(active IsNot Nothing)
         If item Is Nothing Then
             hint.Text = "Select a connection from the tree or add a desktop host or workspace feed."
         ElseIf item.Kind = "Workspace feed" Then
@@ -1031,7 +984,7 @@ Friend NotInheritable Class ManagerWindow
         Else
             tree.Focus()
         End If
-        QueueDisplay()
+
     End Sub
 
 #If Smoke Then
@@ -1095,7 +1048,7 @@ Friend NotInheritable Class ManagerWindow
         Dim view As New DesktopView With {.Dock = DockStyle.Fill}
         surface.Controls.Add(view)
         stage.Controls.Add(surface)
-        sessions.Add(item.FilePath, New Session With {.View = view, .Surface = surface, .SeenConnection = True, .ResolutionText = "Auto fit"})
+        sessions.Add(item.FilePath, New Session With {.View = view, .Surface = surface, .SeenConnection = True})
         tree.SelectedNode = node
         Render()
         Dim normalBounds = Bounds
@@ -1125,14 +1078,13 @@ Friend NotInheritable Class ManagerWindow
             FormBorderStyle <> normalBorder OrElse view.IsDisposed OrElse view.Handle <> originalHandle Then
             Throw New InvalidOperationException("Exiting full screen did not restore the manager and its RDP view.")
         End If
-        Dim active = sessions(item.FilePath)
-        active.RequestedSize = New Size(1280, 720)
-        active.ResolutionDeadline = DateTime.UtcNow.AddSeconds(-1)
-        CheckRequestedDisplay(active)
-        If Not active.RequestedSize.IsEmpty OrElse active.ResolutionText <> "Auto fit" OrElse
-            view.Dock <> DockStyle.Fill OrElse Not statusText.Text.Contains("did not confirm") Then
-            Throw New InvalidOperationException("An unconfirmed resize changed the active display.")
+        Dim previousSize = view.ClientSize
+        Dim originalFormSize = Size
+        Size = New Size(Width + 48, Height + 40)
+        If view.ClientSize = previousSize OrElse view.ClientSize <> surface.ClientSize OrElse view.Handle <> originalHandle Then
+            Throw New InvalidOperationException("Resizing the workspace did not resize the existing RDP view.")
         End If
+        Size = originalFormSize
         If rootLayout.RowStyles(1).Height <> StatusBarHeight Then Throw New InvalidOperationException("The status bar height was not restored.")
         tree.Nodes.Remove(node)
         sessions.Remove(item.FilePath)
@@ -1377,12 +1329,14 @@ Friend NotInheritable Class ManagerWindow
         Dim title = EditorField("Name", item.Title)
         Dim host = EditorField("Address", item.Address)
         host.ReadOnly = Not embedded AndAlso item.Kind <> "Workspace feed"
-        Dim display = EditorField("Resolution", If(embedded, resolution.Text, "Managed by Windows"))
-        display.ReadOnly = Not embedded
-        Dim newDisplay As String = Nothing
+        Dim clipboard As New CheckBox With {.AccessibleName = "Share clipboard", .Text = "Allow copy and paste", .Dock = DockStyle.Fill,
+            .Checked = item.ShareClipboard}
+        Dim shortcuts As New CheckBox With {.AccessibleName = "Forward Windows shortcuts", .Text = "Send to the remote desktop",
+            .Dock = DockStyle.Fill, .Checked = item.ForwardWindowsShortcuts}
+        Dim labels = If(embedded, New String() {"Name", "Address", "Clipboard", "Keyboard shortcuts"}, New String() {"Name", "Address"})
+        Dim fields = If(embedded, New Control() {title, host, clipboard, shortcuts}, New Control() {title, host})
         Dim saved As Boolean
-        ShowEditor("Connection properties", "Address changes take effect the next time you connect.",
-            New String() {"Name", "Address", "Resolution"}, New Control() {title, host, display},
+        ShowEditor("Connection properties", "Changes apply the next time you connect.", labels, fields,
             Sub()
                 Dim edits = ProfileEdits.Read(EditPath(item))
                 edits.Title = title.Text.Trim()
@@ -1400,18 +1354,14 @@ Friend NotInheritable Class ManagerWindow
                     End If
                     edits.Address = value
                 End If
-                If embedded Then edits.Resolution = CanonicalResolution(display.Text)
+                If embedded Then
+                    edits.ClipboardSharing = clipboard.Checked
+                    edits.KeyboardForwarding = shortcuts.Checked
+                End If
                 edits.Save(EditPath(item))
-                If embedded Then newDisplay = edits.Resolution
                 saved = True
             End Sub)
-        If Not saved Then Return
-        ReloadTree()
-        If newDisplay IsNot Nothing Then
-            resolution.Text = newDisplay
-            Dim active As Session = Nothing
-            If sessions.TryGetValue(item.FilePath, active) AndAlso active.SeenConnection Then ApplySelectedDisplay()
-        End If
+        If saved Then ReloadTree()
     End Sub
 
     Private Sub EditCredentials()
@@ -1449,180 +1399,6 @@ Friend NotInheritable Class ManagerWindow
         ReloadTree()
     End Sub
 
-    Friend Shared Function CanonicalResolution(value As String) As String
-        value = value.Trim()
-        If value.Equals("Auto fit", StringComparison.OrdinalIgnoreCase) Then Return "Auto fit"
-        Dim match = Regex.Match(value, "\A([0-9]{3,4})\s*[xX×]\s*([0-9]{3,4})\z")
-        If match.Success Then
-            Dim width = Integer.Parse(match.Groups(1).Value)
-            Dim height = Integer.Parse(match.Groups(2).Value)
-            If width >= 200 AndAlso width <= 8192 AndAlso height >= 200 AndAlso height <= 8192 Then
-                Return width & " × " & height
-            End If
-        End If
-        Throw New FormatException("Choose Auto fit or enter a resolution such as 1920 x 1080.")
-    End Function
-
-    Private Function DisplaySize(display As String) As Size
-        If display = "Auto fit" Then Return DesktopView.ProtocolSize(stage.ClientSize)
-        Dim parts = display.Split("×"c)
-        Return New Size(Integer.Parse(parts(0).Trim()), Integer.Parse(parts(1).Trim()))
-    End Function
-
-    Private Function LiveDisplaySize(display As String) As Size
-        Dim size = DisplaySize(display)
-        If size.Width Mod 2 <> 0 Then Throw New FormatException("Live RDP resolution needs an even width, such as 1920 × 1080.")
-        Return size
-    End Function
-
-    Private Sub QueueDisplay()
-        If Not IsHandleCreated OrElse IsDisposed OrElse Disposing Then Return
-        displayTimer.Stop()
-        displayTimer.Start()
-    End Sub
-
-    Protected Overrides Sub WndProc(ByRef message As Message)
-        MyBase.WndProc(message)
-        If message.Msg = &H2E0 OrElse message.Msg = &H7E OrElse message.Msg = &H232 Then QueueDisplay()
-    End Sub
-
-    Private Sub UpdateVisibleAutoDisplay()
-        If WindowState = FormWindowState.Minimized OrElse Not Visible Then Return
-        Dim item = Selected()
-        Dim active As Session = Nothing
-        If item IsNot Nothing AndAlso sessions.TryGetValue(item.FilePath, active) AndAlso active.SeenConnection AndAlso
-            active.ResolutionText = "Auto fit" AndAlso active.RequestedSize.IsEmpty Then
-            UpdateAutoDisplay(active)
-        End If
-    End Sub
-
-    Private Sub ApplySelectedDisplay()
-        Dim item = Selected()
-        If item Is Nothing OrElse item.NativeRequired() Then Return
-        Dim display = CanonicalResolution(resolution.Text)
-        Dim active As Session = Nothing
-        If Not sessions.TryGetValue(item.FilePath, active) Then
-            SaveResolution(item, display)
-            resolution.Text = display
-            Return
-        End If
-        If Not active.SeenConnection OrElse active.View.ConnectionState <> 1 Then
-            LoadResolution()
-            Return
-        End If
-        Dim size = LiveDisplaySize(display)
-        If display <> "Auto fit" AndAlso active.RequestedSize = size Then Return
-        active.RequestedSize = Size.Empty
-        If display = "Auto fit" Then
-            If UpdateAutoDisplay(active) Then SaveResolution(item, display)
-        ElseIf active.View.RemoteSize = size Then
-            CommitFixedDisplay(item, active, size)
-        Else
-            Try
-                active.View.UpdateDisplay(size, 96)
-                active.RequestedSize = size
-                active.ResolutionDeadline = DateTime.UtcNow.AddSeconds(6)
-                statusText.Text = "Waiting for the remote desktop to confirm " & display & "…"
-            Catch ex As COMException
-                statusText.Text = "Windows rejected the RDP resize (0x" & ex.ErrorCode.ToString("X8") & ")."
-            End Try
-        End If
-        LoadResolution()
-    End Sub
-
-    Private Sub SaveResolution(item As Connection, display As String)
-        Dim edits = ProfileEdits.Read(EditPath(item))
-        If edits.Resolution = display Then Return
-        edits.Resolution = display
-        edits.Save(EditPath(item))
-        item.Edits = edits
-    End Sub
-
-    Private Function UpdateAutoDisplay(active As Session) As Boolean
-        Dim size = DisplaySize("Auto fit")
-        Dim dpi = Math.Max(96, CInt(GetDpiForWindow(Handle)))
-        If active.AppliedSize = size AndAlso active.AppliedDpi = dpi AndAlso active.ResolutionText = "Auto fit" Then Return True
-        Try
-            If active.View.ConnectionState <> 1 Then Return False
-            active.View.SetSmartSizing(True)
-        Catch ex As COMException
-            statusText.Text = "Windows could not enable Auto fit (0x" & ex.ErrorCode.ToString("X8") & ")."
-            Return False
-        End Try
-        Try
-            active.View.UpdateDisplay(size, dpi)
-        Catch ex As COMException
-            statusText.Text = "Auto fit is scaling locally (RDP resize 0x" & ex.ErrorCode.ToString("X8") & ")."
-        End Try
-        active.View.Dock = DockStyle.Fill
-        active.Surface.AutoScroll = False
-        active.ResolutionText = "Auto fit"
-        active.AppliedSize = size
-        active.AppliedDpi = dpi
-        Return True
-    End Function
-
-    Private Sub CommitFixedDisplay(item As Connection, active As Session, size As Size)
-        Try
-            active.View.SetSmartSizing(False)
-        Catch ex As COMException
-            statusText.Text = "The remote size changed, but Windows could not disable scaling (0x" & ex.ErrorCode.ToString("X8") & ")."
-            Return
-        End Try
-        active.View.Dock = DockStyle.None
-        active.Surface.AutoScroll = True
-        active.Surface.AutoScrollPosition = Point.Empty
-        active.View.Location = Point.Empty
-        active.View.Size = size
-        active.ResolutionText = size.Width & " × " & size.Height
-        active.AppliedSize = size
-        active.AppliedDpi = 96
-        statusText.Text = "Remote resolution set to " & active.ResolutionText & "."
-        SaveResolution(item, active.ResolutionText)
-    End Sub
-
-    Private Sub CheckRequestedDisplay(active As Session)
-        If active.RequestedSize.IsEmpty Then Return
-        Dim selectedItem = Selected()
-        Dim sessionItem = ConnectionForSession(active)
-        Dim isSelected = selectedItem IsNot Nothing AndAlso String.Equals(selectedItem.FilePath, sessionItem.FilePath, StringComparison.OrdinalIgnoreCase)
-        If active.View.RemoteSize = active.RequestedSize Then
-            Dim confirmed = active.RequestedSize
-            active.RequestedSize = Size.Empty
-            Dim item = If(isSelected, selectedItem, sessionItem)
-            Run(Sub() CommitFixedDisplay(item, active, confirmed))
-        ElseIf DateTime.UtcNow >= active.ResolutionDeadline Then
-            active.RequestedSize = Size.Empty
-            statusText.Text = sessionItem.Title & " did not confirm the requested resolution."
-        Else
-            Return
-        End If
-        If isSelected Then LoadResolution()
-        QueueDisplay()
-    End Sub
-
-    Private Sub LoadResolution()
-        Dim item = Selected()
-        If item Is Nothing OrElse item.NativeRequired() Then Return
-        Dim active As Session = Nothing
-        If sessions.TryGetValue(item.FilePath, active) Then
-            resolution.Text = If(active.RequestedSize.IsEmpty, active.ResolutionText,
-                active.RequestedSize.Width & " × " & active.RequestedSize.Height)
-            Return
-        End If
-        If item.Edits IsNot Nothing AndAlso item.Edits.Resolution.Length > 0 Then
-            resolution.Text = item.Edits.Resolution
-            Return
-        End If
-        Dim width, height As Integer
-        If Integer.TryParse(item.Value("desktopwidth"), width) AndAlso Integer.TryParse(item.Value("desktopheight"), height) AndAlso
-            width >= 200 AndAlso height >= 200 AndAlso width <= 8192 AndAlso height <= 8192 Then
-            resolution.Text = width & " × " & height
-        Else
-            resolution.Text = "Auto fit"
-        End If
-    End Sub
-
     Private Sub RemoveSelected()
         Dim item = Selected()
         If item Is Nothing OrElse item.Kind = "Windows published" OrElse sessions.ContainsKey(item.FilePath) Then Return
@@ -1643,20 +1419,17 @@ Friend NotInheritable Class ManagerWindow
             OpenNative(item.FilePath)
             Return
         End If
-        Dim display = CanonicalResolution(resolution.Text)
-        Dim autoFit = display = "Auto fit"
-        Dim size = DisplaySize(display)
-        Dim surface As New Panel With {.Dock = DockStyle.Fill, .AutoScroll = Not autoFit, .Tag = item}
-        Dim view As New DesktopView With {.Size = size}
-        If autoFit Then view.Dock = DockStyle.Fill
+        Dim size = DesktopView.ProtocolSize(stage.ClientSize)
+        Dim surface As New Panel With {.Dock = DockStyle.Fill, .Tag = item}
+        Dim view As New DesktopView With {.Dock = DockStyle.Fill}
         surface.Controls.Add(view)
         stage.Controls.Add(surface)
         surface.BringToFront()
         Try
             view.CreateControl()
-            view.Configure(item, size, autoFit)
+            view.Configure(item, size)
             view.StartSession()
-            sessions.Add(item.FilePath, New Session With {.View = view, .Surface = surface, .ResolutionText = display, .Started = DateTime.UtcNow})
+            sessions.Add(item.FilePath, New Session With {.View = view, .Surface = surface, .Started = DateTime.UtcNow})
         Catch
             surface.Dispose()
             Throw
@@ -1692,7 +1465,6 @@ Friend NotInheritable Class ManagerWindow
                 completed.Add(pair.Key)
                 Continue For
             End Try
-            If state = 1 Then CheckRequestedDisplay(pair.Value)
             If state = 1 AndAlso Not pair.Value.SeenConnection Then
                 pair.Value.SeenConnection = True
                 statusText.Text = "Connected to " & ConnectionForSession(pair.Value).Title & "."
@@ -1708,7 +1480,6 @@ Friend NotInheritable Class ManagerWindow
             entry.Surface.Dispose()
         Next
         If changed OrElse completed.Count > 0 Then
-            QueueDisplay()
             For Each group As TreeNode In tree.Nodes
                 For Each node As TreeNode In group.Nodes
                     node.Text = NodeTitle(DirectCast(node.Tag, Connection))
@@ -1742,27 +1513,30 @@ Friend Module Program
                     Dim view As New DesktopView()
                     form.Controls.Add(view)
                     view.CreateControl()
-                    view.Configure(New Connection With {.Address = "localhost"}, New Size(1024, 768), True)
+                    Dim defaults As New Connection With {.Address = "localhost"}
+                    Dim size As New Size(1024, 768)
+                    view.Configure(defaults, size)
+                    view.VerifySettings(True, 0, size)
+                    defaults.Settings("redirectclipboard") = "0"
+                    defaults.Settings("keyboardhook") = "1"
+                    view.Configure(defaults, size)
+                    view.VerifySettings(False, 1, size)
+                    defaults.Edits = New ProfileEdits With {.ClipboardSharing = True, .KeyboardForwarding = False}
+                    view.Configure(defaults, size)
+                    view.VerifySettings(True, 0, size)
                     If view.ConnectionState <> 0 Then Throw New InvalidOperationException("Unexpected connection state.")
-                    view.SetSmartSizing(False)
                     If DesktopView.ProtocolSize(New Size(1025, 769)) <> New Size(1024, 769) OrElse
                         DesktopView.ProtocolSize(New Size(8193, 199)) <> New Size(8192, 200) Then
                         Throw New InvalidOperationException("RDP monitor dimensions were not normalized.")
                     End If
-                    Dim disconnectedResize As String = "returned successfully"
-                    Try
-                        view.UpdateDisplay(New Size(1280, 800), 144)
-                    Catch failure As COMException
-                        If failure.ErrorCode <> &H80004005 AndAlso failure.ErrorCode <> &H8007139F AndAlso failure.ErrorCode <> &H8000FFFF Then Throw
-                        disconnectedResize = "HRESULT 0x" & failure.ErrorCode.ToString("X8")
-                    End Try
                     Dim fixture = args(1) & ".xml"
-                    Dim edits As New ProfileEdits With {.Title = "Fixture", .Address = "example.test:3390", .Resolution = "1280 × 800",
+                    Dim edits As New ProfileEdits With {.Title = "Fixture", .Address = "example.test:3390", .ClipboardSharing = False, .KeyboardForwarding = True,
                                                        .User = "fixture", .Domain = "EXAMPLE", .HasCredentials = True}
                     edits.SetPassword("fixture-password")
                     edits.Save(fixture)
                     Dim loaded = ProfileEdits.Read(fixture)
-                    If loaded.Title <> edits.Title OrElse loaded.Address <> edits.Address OrElse loaded.Resolution <> edits.Resolution OrElse
+                    If loaded.Title <> edits.Title OrElse loaded.Address <> edits.Address OrElse loaded.ClipboardSharing <> edits.ClipboardSharing OrElse
+                        loaded.KeyboardForwarding <> edits.KeyboardForwarding OrElse
                         loaded.User <> edits.User OrElse loaded.Domain <> edits.Domain OrElse Not loaded.HasCredentials OrElse
                         loaded.ReadPassword() <> "fixture-password" OrElse IO.File.ReadAllText(fixture).Contains("fixture-password") Then
                         Throw New InvalidOperationException("Profile and credential round trip failed.")
@@ -1772,7 +1546,7 @@ Friend Module Program
                     loaded.Save(fixture)
                     If ProfileEdits.Read(fixture).PasswordCipher <> "" Then Throw New InvalidOperationException("Credential clear failed.")
                     VerifyBackup(args(1) & ".backup-test")
-                    IO.File.WriteAllText(args(1), "ActiveX display binding and monitor bounds verified. Disconnected resize: " & disconnectedResize & ". Profile options and Windows DPAPI credentials round-tripped. Full screen centered, pinned, hid and revealed its controls while retaining the same RDP control. Backup restored desktop, RemoteApp and workspace profiles and skipped duplicates. All three palettes applied and reloaded, and the executable and window icons matched. Sidebar actions fit at minimum width. An unconfirmed resize kept Auto fit and the current layout.")
+                    IO.File.WriteAllText(args(1), "ActiveX SmartSizing, clipboard and keyboard modes verified. Window resizing and full screen retained the RDP view. Profile settings and Windows DPAPI credentials round-tripped. Backups, themes, icons and sidebar layout verified.")
                 End Using
             Catch ex As Exception
                 IO.File.WriteAllText(args(1), ex.ToString())
@@ -1801,7 +1575,7 @@ Friend Module Program
         IO.File.WriteAllText(Path.Combine(restored, "existing.rdp"), "full address:s:keep.example.test" & vbCrLf)
 
         Dim settings As New ProfileEdits With {.Title = "Office desktop", .Address = "desktop.example.test:3390",
-            .Resolution = "1920 × 1080", .User = "office-test", .Domain = "EXAMPLE", .HasCredentials = True}
+            .ClipboardSharing = True, .KeyboardForwarding = True, .User = "office-test", .Domain = "EXAMPLE", .HasCredentials = True}
         settings.SetPassword("nonportable-fixture")
         settings.Save(ConnectionBackup.EditPath(original, desktop))
         Dim backup = Path.Combine(folder, "connections.rdbackup")
@@ -1828,13 +1602,34 @@ Friend Module Program
             ElseIf profile.Address = "desktop.example.test" Then
                 Dim edits = ProfileEdits.Read(ConnectionBackup.EditPath(restored, file))
                 desktopFound = edits.Title = settings.Title AndAlso edits.Address = settings.Address AndAlso
-                    edits.Resolution = settings.Resolution AndAlso edits.User = settings.User AndAlso
+                    edits.ClipboardSharing.GetValueOrDefault() AndAlso edits.KeyboardForwarding.GetValueOrDefault() AndAlso
+                    edits.User = settings.User AndAlso
                     edits.Domain = settings.Domain AndAlso edits.PasswordCipher = ""
             End If
         Next
         If Not desktopFound OrElse Not appFound OrElse Not workspaceFound OrElse Directory.GetFiles(restored).Length <> 4 Then
             Throw New InvalidOperationException("Restored connection data mismatch.")
         End If
+
+        Dim legacy = Path.Combine(folder, "legacy.rdbackup")
+        Dim legacyXml = XElement.Load(backup)
+        For Each entry In legacyXml.Elements("connection")
+            entry.Element("clipboard").Remove()
+            entry.Element("keyboard-forwarding").Remove()
+            entry.Add(New XElement("resolution", "1920 × 1080"))
+        Next
+        legacyXml.Save(legacy)
+        Dim legacyFolder = Path.Combine(folder, "legacy")
+        If ConnectionBackup.Import(legacyFolder, legacy, skipped) <> 3 Then
+            Throw New InvalidOperationException("Legacy backups could not be imported.")
+        End If
+        For Each file In Directory.GetFiles(legacyFolder, "*.rdp")
+            Dim profile = Connection.Read(file)
+            profile.Edits = ProfileEdits.Read(ConnectionBackup.EditPath(legacyFolder, file))
+            If Not profile.NativeRequired() AndAlso (Not profile.ShareClipboard OrElse profile.ForwardWindowsShortcuts) Then
+                Throw New InvalidOperationException("Legacy profiles did not use the default session settings.")
+            End If
+        Next
 
         Dim broken = Path.Combine(folder, "bad.rdbackup")
         Dim xml = XElement.Load(backup)
